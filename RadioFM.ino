@@ -1,20 +1,30 @@
 #include <IRremote.h>
 #include <Wire.h>
-#include <TEA5767.h>
-#include <EEPROM.h>
+#include <TEA5767.h> // Librairie du module radio
+#include <LiquidCrystal.h> // Librairie de l'écran 
+#define MAX9744_I2CADDR 0x4B
+ 
+void radioPrintInfo(const tea5767_info_t *info);
+ 
+void radioUpdateConfig(tea5767_config_t *config);
  
 // Pin definitions
 const int IR_RECEIVE_PIN = 2;
-const int P1 = 3;   // Frequency UP button
-const int B2 = 4;   // Frequency DOWN button
+const int P1 = 7;   // Frequency UP button
+const int B2 = 8;   // Frequency DOWN button
  
-TEA5767 Radio = TEA5767();
-String lastDecodedValue = "";
-float freq = 95.9;          // Default frequency
-const int eepromAddress = 0; // EEPROM address to save freq
+TEA5767 radio(&radioPrintInfo, &radioUpdateConfig);
+float foundStations[10];
+int stationCount;
+int8_t thevol = 23;
+float freq = 96.9;
+float lastFreq = 101.3;
+
+LiquidCrystal lcd(4, 6, 10, 11, 12, 13);
  
 void setup() {
   Serial.begin(9600);
+ 
  
   // IR Receiver
   IrReceiver.begin(IR_RECEIVE_PIN, ENABLE_LED_FEEDBACK);
@@ -25,54 +35,152 @@ void setup() {
  
   // I2C
   Wire.begin();
- 
-  // Load frequency from EEPROM
- // EEPROM.get(eepromAddress, freq);
-  if (freq > 108.00) freq = 78.00;
-  Radio.setFrequency(freq);
-  Serial.print("Starting frequency: ");
-  Serial.println(freq);
- 
+  
+  // Écran 
+  lcd.begin(16, 2);
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Frequence: ");
+  lcd.setCursor(0, 1);
+  lcd.print(freq);
+  
   // Scan I2C devices once
   scanI2CDevices();
+ 
+  radio.awake();
+ 
+  radio.setFrequency(freq);
+ 
+  if (! setvolume(thevol)) {
+    Serial.println("Failed to set volume, MAX9744 not found!");
+    while (1);
+  }
 }
+
+
  
 void loop() {
-  handleIR();
+
+  if (abs(freq - lastFreq) > 0.05){  // only update screen if freq changed
+    lastFreq = freq;
+    lcd.setCursor(0, 1);
+    lcd.print(freq);
+  }
+  
+  if (! Serial.available()) return;
+  
+  // read a character from serial console
+  char c = Serial.read();
+  
+  // increase
+  if (c == '+') {
+    thevol++;
+  }
+  // decrease
+  else if (c == '-') {
+    thevol--;
+  }
+  // ignore anything else
+  else
+    return;
+    
+  if (thevol > 63) thevol = 63;
+  if (thevol < 0) thevol = 0;
  
-  // Frequency UP
-  if (digitalRead(P1) == HIGH) {
-    freq += 0.1;
-    EEPROM.put(eepromAddress, freq);
-    Radio.setFrequency(freq);
-    Serial.print("Frequency increased: ");
-    Serial.println(freq);
-    delay(200); // Debounce
+  setvolume(thevol);
+
+ 
+  stationCount = 0;
+  radio.awake();
+  for (int i = 0; i < 10; i++) {
+    //radio.searchUp();
+    tea5767_info_t info;
+    radio.getInfo(&info);
+    if (info.band_limit_reached) {
+      break;
+    }
+    foundStations[stationCount] = info.mhz;
+    stationCount++;
+    delay(5000);
   }
  
-  // Frequency DOWN
-  if (digitalRead(B2) == HIGH) {
-    freq -= 0.1;
-    EEPROM.put(eepromAddress, freq);
-    Radio.setFrequency(freq);
-    Serial.print("Frequency decreased: ");
-    Serial.println(freq);
-    delay(200); // Debounce
+  int idx = random(0, stationCount);
+  radio.setFrequency(foundStations[idx]);
+  delay(3000);
+ 
+  radio.mute();
+  delay(3000);
+ 
+  idx = random(0, stationCount);
+  radio.setFrequency(foundStations[idx]);
+  delay(3000);
+ 
+  radio.unmute();
+  delay(5000);
+ 
+  for (int i = 0; i < 10; i++) {
+    radio.mute();
+    radio.searchDown();
+    tea5767_info_t info;
+    radio.getInfo(&info);
+    if (info.band_limit_reached) {
+      radio.unmute();
+      break;
+    }
+    radio.unmute();
+    delay(5000);
   }
+ 
+  //radio.standby();
+  delay(5000);
 }
+ 
+boolean setvolume(int8_t v) {
+  // cant be higher than 63 or lower than 0
+  if (v > 63) v = 63;
+  if (v < 0) v = 0;
+  
+  Serial.print("Setting volume to ");
+  Serial.println(v);
+  Wire.beginTransmission(MAX9744_I2CADDR);
+  Wire.write(v);
+  if (Wire.endTransmission() == 0)
+    return true;
+  else
+    return false;
+}
+ 
+void radioPrintInfo(const tea5767_info_t *info) {
+  Serial.println("**********");
+  if (info->muted) {
+    Serial.println("Muted!");
+  } else if (info->standby) {
+    Serial.println("Standby!");
+  } else {
+    if (info->searching) {
+      Serial.println("Searching...");
+    } else {
+      Serial.print(info->mhz);
+      Serial.println("MHz");
+    }
+  }
+  Serial.print("Stereo: ");
+  Serial.println(info->stereo ? "Stereo" : "Mono");
+  Serial.print("Tune: ");
+  Serial.println(info->tune);
+  Serial.print("Signal level: ");
+  Serial.print(info->signal_level);
+  Serial.println("%");
+  Serial.println("**********");
+}
+ 
+void radioUpdateConfig(tea5767_config_t *config) {
+  config->standby = false;
+}
+ 
  
 // Handle IR remote input
-void handleIR() {
-  if (IrReceiver.decode()) {
-    String decodedValue = decodeKeyValue(IrReceiver.decodedIRData.command);
-    if (decodedValue != "ERROR" && decodedValue != lastDecodedValue) {
-      Serial.print("IR button pressed: ");
-      Serial.println(decodedValue);
-      lastDecodedValue = decodedValue;
-    }
-    IrReceiver.resume(); // Receive next IR value
-  }
-}
+ 
  
 // Scan I2C devices once
 void scanI2CDevices() {
